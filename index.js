@@ -2579,8 +2579,129 @@ function ensureSop(state) {
   return sop
 }
 
-/** 把 {变量} 替换成岗位数据；未知变量原样保留，方便定位 */
-function sopSubstitute(text, vars) {
+/**
+ * v2.5 skill：可执行规则库。
+ * 与 sop 的区别：sop 是"给 agent 读的长文"，skill 是"能被闸门校验的短规则"。
+ * 每条必须有 evidence（真实事故），没有事故依据的规则不许入库——否则就是占预算的空话。
+ */
+function defaultSkills() {
+  const at = '2026-12-02'
+  return [
+    {
+      id: 'screen-dwell',
+      title: 'screen 后 10 分钟内必须打招呼',
+      trigger: '调用 screen 之后',
+      rule: 'screen 有效期 10 分钟；超时 markGreet 会被拒（"这份简历是 N 分钟前看的"）',
+      action: 'screen → 等 22 秒 → 点打招呼 → markGreet → upsert，一条链不中断；中途别去处理别人',
+      severity: 'block',
+      evidence: '12-02 16:43 冷冷：screen 15:57 → 打招呼 16:43，超时 37 分钟被拒，需重开在线简历重新 screen 才能补记',
+      hitCount: 3,
+      enabled: true,
+      builtin: true,
+      createdAt: at,
+      updatedAt: at,
+    },
+    {
+      id: 'click-verify-name',
+      title: '点击前核对详情面板标题栏姓名',
+      trigger: '在简历面板里点「打招呼」「同意」「发送」之前',
+      rule: '面板可能还停在上一人；凭上一步印象直接点按钮 = 打错人',
+      action: '看一眼面板顶部姓名 == 你要操作的人，再点；列表点击后先读一次姓名',
+      severity: 'block',
+      evidence: '12-02 15:57 冷冷：screen 记的是冷冷，面板还停在徐伟简历上，一按落到徐伟的招呼按钮；冷冷只有 screen 记录没有打招呼',
+      hitCount: 2,
+      enabled: true,
+      builtin: true,
+      createdAt: at,
+      updatedAt: at,
+    },
+    {
+      id: 'agree-button-coord',
+      title: '「同意」在卡片和工具条位置相反',
+      trigger: '接收附件简历时点「同意」',
+      rule: '会话卡片里：拒绝≈668 / 同意≈753；底部工具条：拒绝≈753 / 同意≈816。两处左右排列相反',
+      action: '一律点底部工具条的「同意」(x≈816)；绝不用卡片坐标去点工具条',
+      severity: 'block',
+      evidence: '12-02 11:00 刘琪：用卡片同意坐标 753 点工具条，点成「拒绝」，页面显示"您已成功拒绝对方的发送附件简历"，只能发消息请他重发',
+      hitCount: 2,
+      enabled: true,
+      builtin: true,
+      createdAt: at,
+      updatedAt: at,
+    },
+    {
+      id: 'newgreet-no-mark',
+      title: '新招呼（对方先来信）不需要打招呼',
+      trigger: '处理「新招呼」tab 里的人',
+      rule: '他们已先写信，按钮本来就是「继续沟通」；不需要点打招呼，也不需要 markGreet',
+      action: '读在线简历 → screen(decision) → 直接发标准问询 → upsert stage=inbound',
+      severity: 'block',
+      evidence: '12-02 21:38 袁红燕：她是主动来信，按钮始终是「继续沟通」，点击不会产生 greeted 状态；正确做法是 upsert inbound',
+      hitCount: 2,
+      enabled: true,
+      builtin: true,
+      createdAt: at,
+      updatedAt: at,
+    },
+    {
+      id: 'gender-symbol',
+      title: '性别看 ♂/♀ 符号，不看颜色',
+      trigger: '在推荐页按「只要女性」筛选时',
+      rule: '头像右上角小圆徽章里是符号：♂=男、♀=女；下面那个橙色/红色胶囊是**薪资标签**，不是性别',
+      action: '认符号；名字像女性的（刘婉翔、范哲哲）也可能是男的，必须看符号',
+      severity: 'block',
+      evidence: '12-02 15:05：我把薪资胶囊的颜色误判成性别，导致两屏筛选失效；放大后才看清是 ♂/♀ 符号',
+      hitCount: 2,
+      enabled: true,
+      builtin: true,
+      createdAt: at,
+      updatedAt: at,
+    },
+    {
+      id: 'precheck-before-reject',
+      title: 'reject / batch 之前必须先 precheck',
+      trigger: '要淘汰一个尚未入账的人时',
+      rule: '台账里没有这个人时，reject 会报「当前岗位台账里没有 X|Y」',
+      action: '先 precheck(source=card|chat, verdict=reject, reason, evidence≥8字) → 再 reject / batch',
+      severity: 'block',
+      evidence: '12-02 多次：批量 reject 失败 3 次，全部因为跳过了 precheck',
+      hitCount: 3,
+      enabled: true,
+      builtin: true,
+      createdAt: at,
+      updatedAt: at,
+    },
+  ]
+}
+
+/** 老台账没有 skills 字段 → 补齐；内置规则缺失（升级新增）→ 补回 */
+function ensureSkill(state) {
+  const def = { version: 1, updatedAt: nowISO(), items: defaultSkills() }
+  if (!state.skills || typeof state.skills !== 'object') {
+    state.skills = def
+    return state.skills
+  }
+  if (!Array.isArray(state.skills.items) || !state.skills.items.length) state.skills.items = def.items
+  if (!state.skills.version) state.skills.version = 1
+  if (!state.skills.updatedAt) state.skills.updatedAt = nowISO()
+  // 内置规则补回（用户可改内容，但删掉的不复活：只补 id 完全不存在的）
+  def.items.forEach((d) => {
+    if (!state.skills.items.some((s) => s.id === d.id)) state.skills.items.push(d)
+  })
+  return state.skills
+}
+
+/** 闸门状态：验证码冷却、最近回执、最近点击、最近收简历时间 */
+function ensureGates(state) {
+  if (!state.gates || typeof state.gates !== 'object') {
+    state.gates = { recentReplies: [], recentClicks: [] }
+  }
+  if (!Array.isArray(state.gates.recentReplies)) state.gates.recentReplies = []
+  if (!Array.isArray(state.gates.recentClicks)) state.gates.recentClicks = []
+  return state.gates
+}
+
+/** 把 {变量} 替换成岗位数据；未知变量原样保留，方便定位 */function sopSubstitute(text, vars) {
   return String(text == null ? '' : text).replace(/\{(\w+)\}/g, (m, k) =>
     Object.prototype.hasOwnProperty.call(vars, k) ? String(vars[k] == null ? '' : vars[k]) : m,
   )
@@ -3538,6 +3659,377 @@ async function runAction(args) {
       }
     })
   }
+
+  // ============ v2.5 skill：可执行规则（不是散文，每条必须带 evidence） ============
+  // 三级注入：L0 常驻（block 且 hitCount>=2，约 800 字）/ L1 目录（id+title 一行）/ L2 深读（op=get）
+  // 为什么这样设计：SOP 曾涨到 10031 字，每轮全文注入把台账和在途清单挤掉了。
+  if (action === 'skill') {
+    const op = String(args.op || 'list')
+    return withState((state) => {
+      const sk = ensureSkill(state)
+      const at = nowISO()
+
+      const slim = (s) => ({
+        id: s.id,
+        title: s.title,
+        trigger: s.trigger,
+        rule: s.rule,
+        action: s.action,
+        severity: s.severity,
+        hitCount: s.hitCount || 0,
+        lastHit: s.lastHit || null,
+        enabled: s.enabled !== false,
+        evidence: s.evidence || '',
+        chars: String(s.action || '').length,
+      })
+
+      if (op === 'list') {
+        const on = sk.items.filter((s) => s.enabled !== false)
+        const l0 = on.filter((s) => s.severity === 'block' && (s.hitCount || 0) >= 2)
+        return {
+          ok: true,
+          version: sk.version || 1,
+          updatedAt: sk.updatedAt,
+          total: sk.items.length,
+          l0Count: l0.length,
+          l0Chars: l0.reduce((n, s) => n + String(s.action || '').length + String(s.rule || '').length + 40, 0),
+          items: sk.items.map(slim),
+          l0Ids: l0.map((s) => s.id),
+        }
+      }
+
+      if (op === 'inject') {
+        // L0 常驻正文：只给 block 且命中过 2 次以上的
+        const on = sk.items.filter((s) => s.enabled !== false)
+        const l0 = on.filter((s) => s.severity === 'block' && (s.hitCount || 0) >= 2)
+        const lines = l0.map((s, i) => `${i + 1}. **${s.title}**（${s.id}）\n   规则：${s.rule}\n   做法：${s.action}`)
+        const catalog = on.filter((s) => !l0.includes(s)).map((s) => `· ${s.id} — ${s.title}`)
+        return {
+          ok: true,
+          l0Ids: l0.map((s) => s.id),
+          l0Text: lines.length ? '## 硬规则（违反会当场失败）\n' + lines.join('\n') : '## 硬规则\n（暂无，先跑几轮让 hitCount 涨起来）',
+          l1Text: catalog.length ? '## 其它规则（需要时 skill get <id> 看全文）\n' + catalog.join('\n') : '',
+          l0Chars: lines.join('\n').length,
+          l1Chars: catalog.join('\n').length,
+        }
+      }
+
+      if (op === 'get') {
+        const s = sk.items.find((x) => x.id === args.id)
+        if (!s) return { ok: false, error: `没有这条 skill：${args.id}（先 op=list 看 id）` }
+        return { ok: true, ...slim(s) }
+      }
+
+      if (op === 'set') {
+        if (!args.id) return { ok: false, error: 'set 需要 id' }
+        const s = sk.items.find((x) => x.id === args.id)
+        if (!s) return { ok: false, error: `没有这条 skill：${args.id}` }
+        const fields = ['title', 'trigger', 'rule', 'action', 'severity', 'evidence', 'enabled']
+        fields.forEach((f) => {
+          if (args[f] !== undefined && args[f] !== null) s[f] = args[f]
+        })
+        if (s.evidence === undefined || s.evidence === null) s.evidence = ''
+        s.updatedAt = at
+        sk.updatedAt = at
+        return { ok: true, ...slim(s) }
+      }
+
+      if (op === 'add') {
+        const title = String(args.title || '').trim()
+        if (!title) return { ok: false, error: 'add 需要 title' }
+        const evidence = String(args.evidence || '').trim()
+        if (!evidence) return { ok: false, error: 'add 需要 evidence：没有真实事故的规则是空话，不许入库' }
+        const id = String(args.id || 'k-' + Date.now().toString(36)).trim()
+        if (sk.items.some((s) => s.id === id)) return { ok: false, error: `id 已存在：${id}` }
+        sk.items.push({
+          id,
+          title,
+          trigger: String(args.trigger || ''),
+          rule: String(args.rule || ''),
+          action: String(args.action || ''),
+          severity: args.severity === 'warn' ? 'warn' : 'block',
+          evidence,
+          hitCount: Number(args.hitCount || 0),
+          enabled: args.enabled !== false,
+          builtin: false,
+          createdAt: at,
+          updatedAt: at,
+        })
+        sk.updatedAt = at
+        return { ok: true, id, total: sk.items.length }
+      }
+
+      if (op === 'hit') {
+        const s = sk.items.find((x) => x.id === args.id)
+        if (!s) return { ok: false, error: `没有这条 skill：${args.id}` }
+        s.hitCount = (s.hitCount || 0) + 1
+        s.lastHit = at
+        sk.updatedAt = at
+        return { ok: true, id: s.id, hitCount: s.hitCount, promoted: s.severity === 'block' && s.hitCount >= 2 }
+      }
+
+      if (op === 'remove') {
+        const i = sk.items.findIndex((x) => x.id === args.id)
+        if (i < 0) return { ok: false, error: `没有这条 skill：${args.id}` }
+        const rm = sk.items.splice(i, 1)[0]
+        sk.updatedAt = at
+        return { ok: true, removed: rm.id, title: rm.title }
+      }
+
+      if (op === 'promote') {
+        // 把 lesson 升格为 skill；必须有 evidence
+        const sopNow = ensureSop(state)
+        const les = sopNow.lessons.find((l) => l.id === args.id)
+        if (!les) return { ok: false, error: `没有这条 lesson：${args.id}（先 sop op=lessons 看 id）` }
+        const rule = String(args.rule || les.text || '').trim()
+        if (!rule) return { ok: false, error: 'promote 需要 rule（或 lesson 本身有 text）' }
+        const id = String(args.skillId || 'k-' + Date.now().toString(36)).trim()
+        sk.items.push({
+          id,
+          title: String(args.title || les.text.slice(0, 40)),
+          trigger: String(args.trigger || ''),
+          rule,
+          action: String(args.action || rule),
+          severity: args.severity === 'warn' ? 'warn' : 'block',
+          evidence: String(args.evidence || `${les.at} ${les.source || 'auto'}：${les.text}`),
+          hitCount: Math.max(2, les.hits || 0),
+          enabled: true,
+          builtin: false,
+          createdAt: at,
+          updatedAt: at,
+        })
+        sk.updatedAt = at
+        return { ok: true, id, from: les.id, total: sk.items.length }
+      }
+
+      return { ok: false, error: `未知 op：${op}（可用 list/inject/get/set/add/hit/remove/promote）` }
+    })
+  }
+
+  // ============ v2.5 checkpoint：上下文压缩（状态 + 在途 + 规则，不存历史对话） ============
+  if (action === 'checkpoint') {
+    const op = String(args.op || 'show')
+    return withState((state) => {
+      const at = nowISO()
+      const { job } = resolveJob(state)
+      const jobIdNow = job && job.id
+
+      if (op === 'save' || op === 'show') {
+        const cps = Array.isArray(state.candidates) ? null : state.candidates
+        const all = Object.keys(state.candidates || {})
+          .map((k) => state.candidates[k])
+          .filter((c) => c && c.jobId === jobIdNow)
+        const byStage = (st) => all.filter((c) => c.stage === st).map((c) => c.name)
+        const sk = ensureSkill(state)
+        const l0 = sk.items.filter((s) => s.enabled !== false && s.severity === 'block' && (s.hitCount || 0) >= 2)
+        const g = ensureGates(state)
+        const cp = {
+          at,
+          job: job ? { id: job.id, name: job.name, criteria: job.criteria || {} } : null,
+          mode: state.mode,
+          quota: state.counter && state.counter.date ? { date: state.counter.date, greeted: state.counter.greeted || 0 } : null,
+          inFlight: {
+            screenedNotGreeted: all.filter((c) => c.screenAt && !c.greetedAt && c.stage === 'new').map((c) => c.name),
+            askResumeSent: all.filter((c) => c.stage === 'resume_requested').map((c) => c.name),
+            resumePending: all.filter((c) => c.stage === 'qualified').map((c) => c.name),
+            awaitingReply: byStage('inbound'),
+            resumeReceived: byStage('resume_received').slice(0, 20),
+            pending: byStage('pending'),
+          },
+          gates: {
+            captchaPending: Boolean(g.captchaPending),
+            slowUntil: g.slowUntil || null,
+            lastAckAt: g.lastAcceptAt || null,
+          },
+          l0Ids: l0.map((s) => s.id),
+        }
+        if (op === 'save') {
+          state.checkpoint = cp
+          return { ok: true, saved: true, at, path: 'state.checkpoint', cp }
+        }
+        return { ok: true, cp: state.checkpoint || cp, stored: Boolean(state.checkpoint) }
+      }
+
+      if (op === 'prompt') {
+        // 生成可直接粘贴到新会话的接续指令
+        const cp = state.checkpoint
+        if (!cp) return { ok: false, error: '还没有 checkpoint，先 op=save' }
+        const f = cp.inFlight || {}
+        const q = cp.quota || {}
+        const lines = []
+        lines.push(`你在做 BOSS 直聘招聘，岗位「${cp.job && cp.job.name}」。`)
+        const c = (cp.job && cp.job.criteria) || {}
+        if (c.city || c.salary) lines.push(`地点 ${c.city || '?'}，薪资 ${c.salary || (c.salaryMinK + '-' + c.salaryMaxK + 'K')}。`)
+        lines.push(`当前模式=${cp.mode}。`)
+        if (q.date) lines.push(`今日（${q.date}）已打招呼 ${q.greeted} 条。`)
+        const seg = (label, arr) => {
+          if (arr && arr.length) lines.push(`${label}：${arr.join('、')}`)
+        }
+        seg('**在途·已筛未打**', f.screenedNotGreeted)
+        seg('**在途·已索简历等回**', f.resumePending)
+        seg('**在途·已索简历进行中**', f.askResumeSent)
+        seg('**在途·已回信待看**', f.awaitingReply)
+        seg('**已收简历**', f.resumeReceived)
+        seg('**待定池**', f.pending)
+        if (cp.gates && cp.gates.captchaPending) {
+          lines.push('**中断**：验证码待人工处理，先让用户点完验证，再 gate op=resolved 恢复。')
+        } else if (cp.gates && cp.gates.slowUntil) {
+          lines.push(`**降速中**：验证码刚解除，到 ${cp.gates.slowUntil} 前间隔翻倍、只做只读操作。`)
+        }
+        if (cp.l0Ids && cp.l0Ids.length) lines.push(`硬规则 ${cp.l0Ids.length} 条（skill op=inject 取全文）。`)
+        lines.push('先做：处理在途清单里最靠前的一项，再按硬项筛选推进。')
+        return { ok: true, prompt: lines.join('\n'), cpAt: cp.at }
+      }
+
+      if (op === 'clear') {
+        state.checkpoint = null
+        return { ok: true, cleared: true }
+      }
+
+      return { ok: false, error: `未知 op：${op}（可用 save/show/prompt/clear）` }
+    })
+  }
+
+  // ============ v2.5 backlog：插件自身的改进项（面向开发者，不注入 agent） ============
+  if (action === 'backlog') {
+    const op = String(args.op || 'list')
+    return withState((state) => {
+      if (!Array.isArray(state.backlog)) state.backlog = []
+      const at = nowISO()
+      if (op === 'list') {
+        return {
+          ok: true,
+          count: state.backlog.length,
+          open: state.backlog.filter((b) => b.status === 'open').length,
+          items: state.backlog,
+        }
+      }
+      if (op === 'add') {
+        const what = String(args.what || args.text || '').trim()
+        if (!what) return { ok: false, error: 'add 需要 what（要改插件什么）' }
+        const item = {
+          id: 'B' + Date.now().toString(36),
+          what,
+          why: String(args.why || ''),
+          kind: String(args.kind || 'improve'),
+          status: 'open',
+          at,
+        }
+        state.backlog.push(item)
+        return { ok: true, id: item.id, total: state.backlog.length }
+      }
+      if (op === 'resolve') {
+        const b = state.backlog.find((x) => x.id === args.id)
+        if (!b) return { ok: false, error: `没有这条 backlog：${args.id}` }
+        b.status = 'done'
+        b.resolvedAt = at
+        b.note = String(args.note || '')
+        return { ok: true, id: b.id, status: 'done' }
+      }
+      if (op === 'remove') {
+        const i = state.backlog.findIndex((x) => x.id === args.id)
+        if (i < 0) return { ok: false, error: `没有这条 backlog：${args.id}` }
+        state.backlog.splice(i, 1)
+        return { ok: true, removed: args.id }
+      }
+      return { ok: false, error: `未知 op：${op}（可用 list/add/resolve/remove）` }
+    })
+  }
+
+  // ============ v2.5 gate：5 个行为闸门（治本，比写规范有效） ============
+  // 直接对着两次验证码的成因：回执文字重复、收完简历立刻回、验证码后继续跑
+  if (action === 'gate') {
+    const op = String(args.op || 'check')
+    return withState((state) => {
+      const g = ensureGates(state)
+      const at = nowISO()
+
+      if (op === 'check') {
+        const out = { ok: true, at, warnings: [], blocks: [] }
+        // 闸门4：验证码 —— 未解之前**中断**（block）；已解则只降速 10 分钟（warn）
+        if (g.captchaPending) {
+          out.blocks.push('验证码待人工处理：立刻停止自动化，等人工点完验证后调 gate op=resolved')
+        } else if (g.slowUntil && new Date(g.slowUntil) > new Date(at)) {
+          const left = Math.ceil((new Date(g.slowUntil) - new Date(at)) / 60000)
+          out.warnings.push(`验证码刚解除，还有 ${left} 分钟降速期：间隔按 pace 的 2 倍走，只做只读操作`)
+        }
+        // 闸门2：回执文字重复
+        const reps = (g.recentReplies || []).filter((r) => r.kind === 'ack')
+        if (reps.length >= 2) {
+          const last = reps[reps.length - 1]
+          const same = reps.filter((r) => r.text === last.text).length
+          if (same >= 2) out.warnings.push(`同一段回执已发 ${same} 次：「${String(last.text).slice(0, 20)}…」→ 换一句，别用模板原样重复`)
+        }
+        // 闸门3：收完简历立刻回执
+        if (g.lastAcceptAt) {
+          const gap = (new Date(at) - new Date(g.lastAcceptAt)) / 1000
+          if (gap < 60) out.warnings.push(`刚收下简历只过了 ${Math.round(gap)} 秒 → 先打开附件读几眼，隔 2-5 分钟再回执`)
+        }
+        // 闸门5：点击坐标方差
+        const pts = g.recentClicks || []
+        if (pts.length >= 3) {
+          const last3 = pts.slice(-3)
+          const sameXY = last3.every((p) => p.x === last3[0].x && p.y === last3[0].y)
+          if (sameXY) out.warnings.push(`连续 3 次点同一坐标 (${last3[0].x},${last3[0].y}) → 用 clickPlan 随机偏移`)
+        }
+        const recent = (g.recentReplies || []).slice(-5).map((r) => ({ kind: r.kind, at: r.at, preview: String(r.text || '').slice(0, 24) }))
+        return { ...out, recentReplies: recent, captchaPending: Boolean(g.captchaPending), slowUntil: g.slowUntil || null, pass: out.blocks.length === 0 }
+      }
+
+      if (op === 'verify') {
+        // 看到 passport/verify.html：立刻中断（不是冷却 2 小时）。
+        // 语义 = captchaPending，人工解完调 op=resolved 即恢复；未解之前禁止打招呼。
+        g.verifyAt = at
+        g.captchaPending = true
+        return {
+          ok: true,
+          captchaPending: true,
+          note: '验证码已登记：现在停止一切自动化操作，等人工在那个浏览器窗口里点完验证；解完后调 gate op=resolved 恢复',
+        }
+      }
+
+      if (op === 'resolved') {
+        // 人工已过验证码：立刻可继续，但前 10 分钟降速（SOP：绝不在解完 10 分钟内恢复原速）
+        const slowMin = Number(args.slowMinutes || 10)
+        g.captchaPending = false
+        g.resolvedAt = at
+        g.slowUntil = new Date(Date.now() + slowMin * 60000).toISOString()
+        return {
+          ok: true,
+          captchaPending: false,
+          slowUntil: g.slowUntil,
+          note: `已恢复。前 ${slowMin} 分钟降速：间隔按 pace 的 2 倍走，先做只读操作（读回信/补台账），别连续打招呼`,
+        }
+      }
+
+      if (op === 'accept') {
+        g.lastAcceptAt = at
+        return { ok: true, lastAcceptAt: at, note: '已记录收简历时间；60 秒内不要发回执' }
+      }
+
+      if (op === 'sent') {
+        if (!Array.isArray(g.recentReplies)) g.recentReplies = []
+        g.recentReplies.push({ at, kind: String(args.kind || 'msg'), text: String(args.text || '') })
+        if (g.recentReplies.length > 20) g.recentReplies = g.recentReplies.slice(-20)
+        return { ok: true, total: g.recentReplies.length }
+      }
+
+      if (op === 'clicked') {
+        if (!Array.isArray(g.recentClicks)) g.recentClicks = []
+        g.recentClicks.push({ at, x: Number(args.x || 0), y: Number(args.y || 0) })
+        if (g.recentClicks.length > 20) g.recentClicks = g.recentClicks.slice(-20)
+        return { ok: true, total: g.recentClicks.length }
+      }
+
+      if (op === 'reset') {
+        state.gates = { recentReplies: [], recentClicks: [] }
+        return { ok: true, reset: true }
+      }
+
+      return { ok: false, error: `未知 op：${op}（可用 check/verify/accept/sent/clicked/reset）` }
+    })
+  }
+
   // ============ v2.4 sweep：拿界面采集的名单反查台账 ============
   // 一次调用直接回答：谁没入账 / 谁轮到我回 / 我发了等对方 / 已终结
   if (action === 'sweep') {
@@ -5976,7 +6468,7 @@ export function apply(ctx) {
             type: 'string',
             enum: [
               'pace', 'upsert', 'batch', 'sweep', 'interview', 'sop', 'list', 'next', 'seen', 'export', 'config',
-              'markGreet', 'markBrowse', 'markVerify', 'log', 'checkReply', 'screen', 'precheck', 'chatScope', 'tabGuard', 'clickPlan', 'readPlan', 'chatTabs', 'nextInbox', 'claim', 'backfill', 'flow', 'observe', 'completeGreet', 'reload', 'backup-export', 'backup-import', 'jobs', 'selectJob', 'job',
+              'markGreet', 'markBrowse', 'markVerify', 'log', 'checkReply', 'screen', 'precheck', 'chatScope', 'tabGuard', 'clickPlan', 'readPlan', 'chatTabs', 'nextInbox', 'claim', 'backfill', 'flow', 'observe', 'completeGreet', 'reload', 'backup-export', 'backup-import', 'skill', 'checkpoint', 'backlog', 'gate', 'jobs', 'selectJob', 'job',
               'createJob', 'deleteJob', 'mode', 'check', 'view', 'star', 'reject', 'stats', 'evaluate', 'audit',
             ],
             description:
@@ -5993,7 +6485,11 @@ export function apply(ctx) {
               'list=查台账（支持过滤与排序）；next=待办队列；stats=漏斗与淘汰分布；seen=是否已登记；' +
               'export=导出（csv/markdown）；config=改当前岗位口径/话术；markGreet/markBrowse=记计数；pace=节奏与下一步；' +
               'checkReply=回话发出前过边界（text=你要发的话，pass!==true 就不许发）；' +
-              'clickPlan=给控件坐标生成拟人点击动作序列（随机偏移/预移动/停留/后置停顿），照着执行；readPlan=生成「看在线简历逐步往下滑」的动作序列（打开简历后先调它）；chatTabs=声明当前在沟通页哪个 tab 并给出这一屏的处理方式与推荐浏览顺序；nextInbox=按 tab 的真实流转语义，从台账算出「这一屏该处理谁、下一步做什么」，不该动的直接标 wait 省时间；claim=多角色协作租约（take/release/status）；flow=查看/选择当前子流程的固定步骤和允许动作；observe=登记当前页面名单与未读事实（不代替简历阅读）；completeGreet=一次完成节奏校验、招呼计数和台账更新；backfill=按 stage 批量补 resumeAt/interviewAt/greetedAt',
+              'clickPlan=给控件坐标生成拟人点击动作序列（随机偏移/预移动/停留/后置停顿），照着执行；readPlan=生成「看在线简历逐步往下滑」的动作序列（打开简历后先调它）；chatTabs=声明当前在沟通页哪个 tab 并给出这一屏的处理方式与推荐浏览顺序；nextInbox=按 tab 的真实流转语义，从台账算出「这一屏该处理谁、下一步做什么」，不该动的直接标 wait 省时间；claim=多角色协作租约（take/release/status）；flow=查看/选择当前子流程的固定步骤和允许动作；observe=登记当前页面名单与未读事实（不代替简历阅读）；completeGreet=一次完成节奏校验、招呼计数和台账更新；backfill=按 stage 批量补 resumeAt/interviewAt/greetedAt；' +
+              'skill=可执行规则库（每条必须带 evidence）：op=list 列表/inject 取 L0 常驻正文与 L1 目录/get 读全文/set 改/add 新增/hit 记命中/remove 删/promote 把 sop lesson 升格。L0=severity为block且hitCount≥2的规则，每轮只注这几条省 token；' +
+              'checkpoint=上下文压缩（只存状态+在途+规则，不存历史对话）：op=save 写快照/show 看/prompt 生成可直接粘到新会话的接续指令/clear 清空；' +
+              'backlog=插件自身改进项（面向开发者）：op=list/add/resolve/remove；' +
+              'gate=行为闸门：op=check 查该注意什么（验证码是否待处理/回执文字重复/收完简历立刻回/固定坐标）/verify 看到 passport-verify.html 时登记「中断待人工」/resolved 人工解完后恢复（自动带 10 分钟降速）/accept 记收简历时间/sent 记已发文本/clicked 记点击坐标/reset 清空。**验证码语义=中断不是冷却：人工解完即可继续，只是前 10 分钟降速**',
           },
           track: { type: 'string', enum: ['recommend', 'newGreet', 'chatting', 'resume', 'interview'], description: 'flow 用：选择本轮唯一子流程' },
           tab: { type: 'string', enum: ['recommend', 'newGreet', 'chatting', 'resume'], description: 'observe 用：当前页面/子流程' },
